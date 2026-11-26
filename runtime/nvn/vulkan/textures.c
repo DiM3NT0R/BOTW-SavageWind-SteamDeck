@@ -1147,6 +1147,26 @@ static uint64_t full_hash_budget, full_hash_budget_frame;
 static uint64_t hash_full(const uint8_t *p, uint64_t n) {
     uint64_t h0 = 0x9E3779B97F4A7C15ull ^ n, h1 = 0xC2B2AE3D27D4EB4Full, h2 = 0x165667B19E3779F9ull, h3 = 0x27D4EB2F165667C5ull;
     uint64_t i = 0;
+#ifdef __AVX2__
+    if (n >= 64) {
+        typedef uint64_t v4u64 __attribute__((vector_size(32), aligned(1)));
+        typedef uint32_t v8u32 __attribute__((vector_size(32), aligned(1)));
+        v4u64 a = {h0, h1, h2, h3};
+        v4u64 b = {h0 ^ 0x517CC1B727220A95ull, h1 ^ 0x9E3779B97F4A7C15ull, h2 ^ 0xC2B2AE3D27D4EB4Full, h3 ^ 0x165667B19E3779F9ull};
+        const v8u32 mul = {0x85EBCA6Bu, 0xC2B2AE35u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x85EBCA6Bu, 0xC2B2AE35u};
+        for (; i + 64 <= n; i += 64) {
+            v4u64 x0, x1;
+            memcpy(&x0, p + i, 32);
+            memcpy(&x1, p + i + 32, 32);
+            v8u32 t0 = (v8u32)(a ^ x0) * mul;
+            v8u32 t1 = (v8u32)(b ^ x1) * mul;
+            a = (v4u64)t0 ^ ((v4u64)t0 >> 29);
+            b = (v4u64)t1 ^ ((v4u64)t1 >> 29);
+        }
+        a ^= b;
+        h0 = a[0]; h1 = a[1]; h2 = a[2]; h3 = a[3];
+    }
+#endif
     for (; i + 32 <= n; i += 32) {
         uint64_t v[4];
         memcpy(v, p + i, 32);
@@ -1215,7 +1235,7 @@ static void upload_texture(NvnTexture *t, TexBackend *b, bool written) {
     if (!t->addr || t->target == 10) return;
     uint64_t frame = vk_frame_counter();
     if (!written && b->uploaded && b->checked_frame == frame) return;
-    if (!written && b->uploaded && !b->dynamic && ((frame + ((uintptr_t)b >> 6)) & 7)) return;
+    if (!written && b->uploaded && !b->dynamic && ((frame + ((uintptr_t)b >> 6)) & 31)) return;
     const FormatInfo *fi = t->layout.fmt;
     if (!fi || !fi->bpb) return;
     uint64_t total = storage_size(t);
@@ -1234,12 +1254,12 @@ static void upload_texture(NvnTexture *t, TexBackend *b, bool written) {
     prof_tex_checks++;
     SW_TALLY("tex/checks");
     if (t->flags & 0x10) b->dynamic = true;
-    if (full_hash_budget_frame != frame) { full_hash_budget_frame = frame; full_hash_budget = 4 << 20; }
+    if (full_hash_budget_frame != frame) { full_hash_budget_frame = frame; full_hash_budget = 1 << 20; }
     const uint8_t *mem = (const uint8_t *)(uintptr_t)t->addr;
     static int always_full = -1;
     if (always_full < 0) always_full = getenv("SAVAGEWIND_TEX_FULLHASH") ? 1 : 0;
     bool full = b->dynamic || !b->uploaded || always_full;
-    if (!full && frame - b->full_frame >= 120 && full_hash_budget >= total) { full = true; full_hash_budget -= total; }
+    if (!full && frame - b->full_frame >= 600 && full_hash_budget >= total) { full = true; full_hash_budget -= total; }
     if (!full) {
         prof_tex_samples++;
         SW_TALLY("tex/sampled");

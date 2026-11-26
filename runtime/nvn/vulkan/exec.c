@@ -1068,9 +1068,11 @@ static VkSpan copy_dedupe(int slot, const void *data, uint64_t size, uint64_t al
 // the range it wrote: each copy keeps the update count it was made at and which written ranges it covers. (Copies used
 // to be shared within one GPU piece of ~300 draws and every UpdateUniformBuffer dropped them all: ~3000 copies, ~15 MB,
 // a frame in the open world.)
-#define GCOPY_TAB 4096
-#define UUB_MAX 64
-static struct { uint64_t addr, size, gen, serial, mask; int chunk; VkSpan span; } gcopy[GCOPY_TAB];
+#define GCOPY_SETS 16384
+#define GCOPY_WAYS 2
+#define UUB_MAX 128
+static struct { uint64_t addr, size, gen, serial, mask0, mask1; int chunk; VkSpan span; } gcopy[GCOPY_SETS][GCOPY_WAYS];
+static uint8_t gcopy_rr[GCOPY_SETS];
 static uint64_t gcopy_gen = 1;
 static struct { uint64_t lo, hi, serial; } uubt[UUB_MAX];  // ranges UpdateUniformBuffer wrote, with the last update's count
 static int nuub;
@@ -1097,26 +1099,40 @@ static void uub_note(uint64_t lo, uint64_t hi) {
 
 static VkSpan guest_copy(uint64_t addr, uint64_t size) {
     uint64_t h = (addr * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full);
-    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (GCOPY_TAB - 1);
-    __typeof__(gcopy[0]) *e = &gcopy[slot];
+    uint32_t set = (uint32_t)(h ^ (h >> 32)) & (GCOPY_SETS - 1);
     uint64_t gen = __atomic_load_n(&gcopy_gen, __ATOMIC_RELAXED);
-    if (e->gen == gen && e->addr == addr && e->size == size) {
-        bool stale = false;
-        for (uint64_t m = e->mask; m && !stale; m &= m - 1) stale = uubt[__builtin_ctzll(m)].serial > e->serial;
-        if (!stale) {
-            uint64_t pending = vk_pending_seq();
-            if (chunks[e->chunk].seq < pending) chunks[e->chunk].seq = pending;
-            stat_gcopy_hit++;
-            return e->span;
+    __typeof__(gcopy[0][0]) *e = NULL;
+    for (int w = 0; w < GCOPY_WAYS; w++) {
+        __typeof__(gcopy[0][0]) *c = &gcopy[set][w];
+        if (c->gen == gen && c->addr == addr && c->size == size) {
+            bool stale = false;
+            for (uint64_t m = c->mask0; m && !stale; m &= m - 1) stale = uubt[__builtin_ctzll(m)].serial > c->serial;
+            for (uint64_t m = c->mask1; m && !stale; m &= m - 1) stale = uubt[64 + __builtin_ctzll(m)].serial > c->serial;
+            if (!stale) {
+                uint64_t pending = vk_pending_seq();
+                if (chunks[c->chunk].seq < pending) chunks[c->chunk].seq = pending;
+                stat_gcopy_hit++;
+                return c->span;
+            }
+            e = c;
+            break;
         }
+        if (!e && c->gen != gen) e = c;
+    }
+    if (!e) {
+        uint8_t w = gcopy_rr[set]++ & (GCOPY_WAYS - 1);
+        e = &gcopy[set][w];
     }
     stat_gcopy_miss++;
     stat_gcopy_bytes += size;
     VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
-    uint64_t mask = 0;
+    uint64_t mask0 = 0, mask1 = 0;
     for (int i = 0; i < nuub; i++)
-        if (addr < uubt[i].hi && uubt[i].lo < addr + size) mask |= 1ull << i;
-    e->addr = addr; e->size = size; e->gen = gen; e->serial = uub_serial; e->mask = mask; e->chunk = active; e->span = s;
+        if (addr < uubt[i].hi && uubt[i].lo < addr + size) {
+            if (i < 64) mask0 |= 1ull << i;
+            else mask1 |= 1ull << (i - 64);
+        }
+    e->addr = addr; e->size = size; e->gen = gen; e->serial = uub_serial; e->mask0 = mask0; e->mask1 = mask1; e->chunk = active; e->span = s;
     return s;
 }
 
@@ -4172,6 +4188,7 @@ static bool same_image(NvnTexture *a, NvnTexture *b) {
 }
 static bool is_attachment(NvnTexture *t) {
     if (!t) return false;
+    if (t->backend && ((TexBackend *)t->backend)->uploaded && !((TexBackend *)t->backend)->gpu_owned) return false;
     if (same_image(t, st.rt.depth)) return true;
     for (int i = 0; i < st.rt.ncolor; i++) if (same_image(t, st.rt.color[i]) && !(det_draw & (1u << i))) return true;
     return false;
@@ -4678,6 +4695,7 @@ static VkDescriptorBufferInfo ubo_span(VkSpan s, uint64_t size) {
 
 static bool gw_ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out);
 static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out);
+static bool guest_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off);
 
 // Shadow maps made bigger than the game's (Video > Shadow resolution, textures.c RS_SHADOW): the shaders that filter
 // them offset their taps by a texel size the game passes in a constant buffer (BOTW's deferred sun shadow passes:
@@ -5178,9 +5196,19 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         NvnShaderStage *ss = &st.program->stages[stage];
         uint64_t size = ss->const_size ? ss->const_size : 16;
         if (size < si->cbuf_size[1]) size = si->cbuf_size[1];
+        uint64_t caddr = ss->code_addr + ss->const_offset;
         VkDescriptorBufferInfo direct;
-        if (ubo_direct(ss->code_addr + ss->const_offset, size, &direct)) return direct;  // (constants: never rewritten)
-        return ubo_span(guest_copy(ss->code_addr + ss->const_offset, size), size);  // (constant: shared per submission)
+        if (ubo_direct(caddr, size, &direct)) return direct;  // (constants: never rewritten)
+        if (g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
+            caddr % g_vk.props.limits.minUniformBufferOffsetAlignment == 0) {
+            VkBuffer b;
+            VkDeviceSize off;
+            if (guest_direct(caddr, size, &b, &off)) {
+                stat_ubo_direct++;
+                return (VkDescriptorBufferInfo){b, off, size};
+            }
+        }
+        return ubo_span(guest_copy(caddr, size), size);  // (constant: shared per submission)
     }
     int idx = k - 3;  // cbuf_base
     Range r = (idx >= 0 && idx < 18) ? st.ubuf[stage][idx] : (Range){0, 0};
@@ -6906,11 +6934,11 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
         float bias, sc[2];
         uint32_t wh[2];
         VkDescriptorImageInfo ii;
-    } m[2048];
+    } m[8192];
     uint8_t blend = st.color_state[0] & 1;
     float bias = stage == 1 && pass_mvec >= 0 && rt_jitter_on() ? scene_mip_bias : 0;  // (the material bias, if it is one)
     uint64_t frame = vk_frame_counter();
-    uint32_t k = (uint32_t)((h * 0x9E3779B97F4A7C15ull ^ (uint64_t)st_->type << 3 ^ (uint64_t)stage << 7 ^ blend) >> 53) & 2047;
+    uint32_t k = (uint32_t)((h * 0x9E3779B97F4A7C15ull ^ (uint64_t)st_->type << 3 ^ (uint64_t)stage << 7 ^ blend) >> 51) & 8191;
     __typeof__(m[0]) *e = &m[k];
     if (e->valid && e->h == h && e->frame == frame && e->gen == vk_view_gen && e->tpool == st.tpool && e->spool == st.spool &&
         e->type == st_->type && e->stage == stage && e->blend == blend && e->bias == bias && e->tex == te->tex &&
@@ -6951,9 +6979,9 @@ static void texture_info_(int stage, ShaderInfo *si, int i, VkDescriptorImageInf
             extern uint64_t vk_frame_counter(void);
             static int nomemo = -1;
             if (nomemo < 0) nomemo = getenv("SAVAGEWIND_VK_NO_TEX_MEMO") != NULL;
-            static struct { NvnTexture *tex; uint64_t vh, frame; uint32_t gen; uint8_t type, has_view; VkImageView view; } memo[1024];
+            static struct { NvnTexture *tex; uint64_t vh, frame; uint32_t gen; uint8_t type, has_view; VkImageView view; } memo[4096];
             uint64_t vh = e->has_view ? hash_words(0, &e->view, sizeof e->view) : 0, frame = vk_frame_counter();
-            uint32_t ms = (uint32_t)((((uintptr_t)et >> 4) ^ vh ^ (uint64_t)st_->type * 0x9E3779B97F4A7C15ull) & 1023);
+            uint32_t ms = (uint32_t)((((uintptr_t)et >> 4) ^ vh ^ (uint64_t)st_->type * 0x9E3779B97F4A7C15ull) & 4095);
             if (!nomemo && memo[ms].tex == et && memo[ms].vh == vh && memo[ms].frame == frame && memo[ms].gen == vk_view_gen &&
                 memo[ms].type == st_->type && memo[ms].has_view == e->has_view) {
                 view = memo[ms].view;
@@ -7014,7 +7042,7 @@ static void texture_info_(int stage, ShaderInfo *si, int i, VkDescriptorImageInf
 // the same material textures and constants): saves the allocation and the update. SAVAGEWIND_VK_NO_SET_CACHE=1: off.
 // Entries are told apart by two independent 64-bit hashes of the contents (no stored key: comparing ~700-byte keys
 // from a 3 MB table cost more than the hashing).
-#define SETC_TAB 4096
+#define SETC_TAB 16384
 typedef struct { uint64_t seq, hash, hash2; VkDescriptorSetLayout layout; VkDescriptorSet set; uint32_t n; } SetEnt;
 static SetEnt *setc;
 
@@ -7046,11 +7074,18 @@ static VkDescriptorSet set_finish(VkDescriptorSetLayout layout, VkWriteDescripto
         }
         h ^= h >> 32;
         if (!setc) setc = calloc(SETC_TAB, sizeof *setc);
-        e = &setc[(h ^ (h >> 31)) & (SETC_TAB - 1)];
-        if (e->seq == seq && e->hash == h && e->hash2 == h2 && e->layout == layout && e->n == (uint32_t)n) {
+        uint32_t s0 = (uint32_t)(h ^ (h >> 31)) & (SETC_TAB - 1);
+        uint32_t s1 = (s0 ^ 1u);
+        SetEnt *e0 = &setc[s0], *e1 = &setc[s1];
+        if (e0->seq == seq && e0->hash == h && e0->hash2 == h2 && e0->layout == layout && e0->n == (uint32_t)n) {
             stat_sets_reused++;
-            return e->set;
+            return e0->set;
         }
+        if (e1->seq == seq && e1->hash == h && e1->hash2 == h2 && e1->layout == layout && e1->n == (uint32_t)n) {
+            stat_sets_reused++;
+            return e1->set;
+        }
+        e = (e0->seq != seq) ? e0 : (e1->seq != seq) ? e1 : ((h & 1) ? e1 : e0);
     }
     VkDescriptorSet ds = vk_alloc_set(layout);
     for (int i = 0; i < n; i++) w[i].dstSet = ds;
@@ -7339,9 +7374,15 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     float rs[65][4];
     if (rscale_row0) memcpy(rs[0], rscale_row0, 16);
     else rs[0][0] = rs[0][1] = 1, rs[0][2] = rs[0][3] = 0;
+    int rscale_bi = -1, tint_bi = -1;
     for (int i = 0; i < p->nbinds; i++) {
         VkBindingInfo *b = &p->binds[i];
         if (b->set != set) continue;
+        if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && (b->binding == 18 || b->binding == 19)) {
+            if (b->binding == 18) rscale_bi = i;
+            else tint_bi = i;
+            continue;  // rscale / tint: written below, once the textures (and their scales) are known
+        }
         w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = VK_NULL_HANDLE, .dstBinding = b->binding,
                                       .descriptorCount = 1, .descriptorType = b->type};
         if (b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && b->binding >= 32) {
@@ -7376,24 +7417,29 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
                                                        : gmem_info();
             w[n].pBufferInfo = &bi[n];
         } else {
-            continue;  // rscale / tint: written below, once the textures (and their scales) are known
+            continue;
         }
         n++;
     }
-    for (int i = 0; i < p->nbinds; i++) {
-        VkBindingInfo *b = &p->binds[i];
-        if (b->set != set || b->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || (b->binding != 18 && b->binding != 19)) continue;
-        w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = VK_NULL_HANDLE, .dstBinding = b->binding,
-                                      .descriptorCount = 1, .descriptorType = b->type};
-        if (b->binding == 18) {
-            for (int t = 0; t < si->ntex && t < 64; t++)
-                rs[1 + t][0] = tex_sc[sg][t][0], rs[1 + t][1] = tex_sc[sg][t][1], rs[1 + t][2] = rs[1 + t][3] = 0;
-            bi[n] = ubo_span(copy_dedupe_in(sg ? DEDUPE_RSCALE_F : DEDUPE_RSCALE_V, rs, (uint64_t)rows * 16, sizeof rs, 256), sizeof rs);
+    if (rscale_bi >= 0) {
+        w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = VK_NULL_HANDLE, .dstBinding = 18,
+                                      .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi[n]};
+        for (int t = 0; t < si->ntex && t < 64; t++)
+            rs[1 + t][0] = tex_sc[sg][t][0], rs[1 + t][1] = tex_sc[sg][t][1], rs[1 + t][2] = rs[1 + t][3] = 0;
+        bi[n] = ubo_span(copy_dedupe_in(sg ? DEDUPE_RSCALE_F : DEDUPE_RSCALE_V, rs, (uint64_t)rows * 16, sizeof rs, 256), sizeof rs);
+        n++;
+    }
+    if (tint_bi >= 0) {
+        w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = VK_NULL_HANDLE, .dstBinding = 19,
+                                      .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi[n]};
+        if (!tint) {
+            static uint64_t zt_seq; static VkSpan zt_sp;
+            uint64_t seq = vk_pending_seq();
+            if (zt_seq != seq) { static const float zero[8] = {0}; zt_sp = vk_transient_copy(zero, 32, 256); zt_seq = seq; }
+            bi[n] = ubo_span(zt_sp, 32);
         } else {
-            float zero[8] = {0};
-            bi[n] = ubo_span(copy_dedupe(DEDUPE_TINT, tint ? tint : zero, 32, 256), 32);
+            bi[n] = ubo_span(copy_dedupe(DEDUPE_TINT, tint, 32, 256), 32);
         }
-        w[n].pBufferInfo = &bi[n];
         n++;
     }
     for (int i = 0; i < nd && dyn; i++) dyn[(*ndyn)++] = dv[i].off;
@@ -8559,11 +8605,13 @@ static void draw_(CmdRec *r, bool indexed) {
     scene_post(pr, r);
     if (pr->hdr && vk_hdr_game_enabled()) pr = pr->hdr;  // (the game's tonemap draw: the extended-curve variant, HDR only)
     fg_draw(pr, r);
-    snap_reason = "draw-depthwrite";
-    if (st.rt.depth && st.ds[0] && st.ds[1]) snapshots_invalidate(st.rt.depth);
-    snap_reason = "draw-colorwrite";
-    for (int i = 0; i < st.rt.ncolor; i++)
-        if (st.rt.color[i] && ((st.channel_mask >> (i * 4)) & 0xF)) snapshots_invalidate(st.rt.color[i]);
+    if (snap_mask) {
+        snap_reason = "draw-depthwrite";
+        if (st.rt.depth && st.ds[0] && st.ds[1]) snapshots_invalidate(st.rt.depth);
+        snap_reason = "draw-colorwrite";
+        for (int i = 0; i < st.rt.ncolor; i++)
+            if (st.rt.color[i] && ((st.channel_mask >> (i * 4)) & 0xF)) snapshots_invalidate(st.rt.color[i]);
+    }
     if (profd) {
         uint64_t now = SDL_GetTicksNS();
         prof_snapshots += now - prof_stage_start;
@@ -9138,8 +9186,10 @@ have_pipe:
         int s = __builtin_ctz(sm);
         VkSpan sp;
         if (s == ZERO_BINDING) {
-            static const float zero[4] = {0, 0, 0, 1};
-            sp = vk_transient_copy(zero, 16, 16);
+            static uint64_t zseq; static VkSpan zsp;
+            uint64_t seq = vk_pending_seq();
+            if (zseq != seq) { static const float zero[4] = {0, 0, 0, 1}; zsp = vk_transient_copy(zero, 16, 16); zseq = seq; }
+            sp = zsp;
         } else {
             Range v = st.vbuf[s];
             VkBuffer dbuf;

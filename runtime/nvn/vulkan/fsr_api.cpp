@@ -15,6 +15,9 @@
 #include <windows.h>
 #else
 #define __declspec(x)  // (ffx_api.h marks its functions dllexport; only their types are used here)
+#include <dlfcn.h>
+#include <limits.h>
+#include <unistd.h>
 #endif
 #include <FidelityFX/api/api/include/vk/ffx_api_vk.h>
 #include <FidelityFX/api/upscalers/include/ffx_upscale.h>
@@ -50,6 +53,37 @@ extern "C" bool fsr_api_present(void) {
         LOG("[fsr] amd_fidelityfx_loader_vk.dll lacks the FSR API's functions\n");
         return false;
     }
+    have = 1;
+#elif defined(__linux__)
+    void *m = nullptr;
+    char exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n > 0) {
+        exe[n] = 0;
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = 0;
+            char p[PATH_MAX + 64];
+            snprintf(p, sizeof p, "%s/amd_fidelityfx_upscaler_vk.so", exe);
+            if (!access(p, R_OK)) m = dlopen(p, RTLD_NOW | RTLD_LOCAL);
+            if (!m) {
+                snprintf(p, sizeof p, "%s/../lib/amd_fidelityfx_upscaler_vk.so", exe);
+                if (!access(p, R_OK)) m = dlopen(p, RTLD_NOW | RTLD_LOCAL);
+            }
+        }
+    }
+    if (!m) m = dlopen("amd_fidelityfx_upscaler_vk.so", RTLD_NOW | RTLD_LOCAL);
+    if (!m) return false;
+    create_context = (PfnFfxCreateContext)dlsym(m, "ffxCreateContext");
+    destroy_context = (PfnFfxDestroyContext)dlsym(m, "ffxDestroyContext");
+    query = (PfnFfxQuery)dlsym(m, "ffxQuery");
+    dispatch = (PfnFfxDispatch)dlsym(m, "ffxDispatch");
+    if (!create_context || !destroy_context || !query || !dispatch) {
+        LOG("[fsr] amd_fidelityfx_upscaler_vk.so lacks the FSR API's functions\n");
+        dlclose(m);
+        return false;
+    }
+    LOG("[fsr] loaded native Linux amd_fidelityfx_upscaler_vk.so\n");
     have = 1;
 #endif
     return have;
