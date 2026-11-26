@@ -10439,7 +10439,8 @@ static void scene_post(Prog *pr, CmdRec *r) {
             src = post_view(f3);
             out = f3;
             w = ow; h = oh;
-            up = cas = false;
+            up = false;
+            if (!rt_fsr4()) cas = false;
         } else if (!up && !dlss && !cas && !taa && !grade) {
             return;
         }

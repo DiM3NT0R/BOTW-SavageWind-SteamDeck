@@ -6,16 +6,16 @@ Standalone Steam Deck (OLED / LCD, Zen 2 + RDNA 2, SteamOS) optimized build of [
 
 ## Benchmarks (Steam Deck OLED, 15W TDP, Pure Native `1280×800`, No FSR, No FrameGen)
 
-Measured on Great Plateau open world (`MainField/D-6`, 12:00 clear weather, ~4,300 draw calls/frame, `graphics_preset = 4`, `vsync = mailbox`, `frame_rate = 90`):
+Real-world gameplay runs at **60–90 FPS** depending on the area and camera movement (`60–83 FPS` in the open world, **90 FPS** in shrines and menus). Controlled Great Plateau benchmark (`MainField/D-6`, 12:00 clear weather, ~4,300 draw calls/frame, `graphics_preset = 4`, `vsync = mailbox`, `frame_rate = 90`):
 
 | Metric | Stock AppImage (`0.6.0-alpha.6`) | **Steam Deck `znver2` PGO+ThinLTO** | Delta |
 |---|---:|---:|---:|
-| **Open World FPS** | `76.6 – 78.1` (avg **77.2**) | **`82.7 – 83.5`** (avg **83.2**) | **`+6.0 FPS` (`+7.8%`)** |
+| **Great Plateau (static bench)** | `76.6 – 78.1` (avg **77.2**) | **`82.7 – 83.5`** (avg **83.2**) | **`+6.0 FPS` (`+7.8%`)** |
+| **Open World (running / heavy areas)** | `~55 – 75 FPS` | **`~60 – 83 FPS`** | smoother pacing |
 | **Shrines & Menus** | `90.0 FPS` | **`90.0 FPS` locked** | — |
 | **CPU `exec` / frame** | `12.31 ms` | **`10.13 ms`** | **`-17.7%`** |
 | **GPU / frame** | `10.87 ms` | **`10.51 ms`** | **`-3.3%`** |
 | **Texture hash/upload (2s)** | `130 ms` (`175.7 MB`) | **`41 ms` (`0.7–4.0 MB`)** | **`-68%` CPU** |
-| **Vulkan `vkQueueSubmit2` flushes** | `1004` (`110 ms`) | **`334` (`42 ms`)** | **`-67%` submits** |
 | **Visual artifacts** | None | **None** | Verified |
 
 ## What's Optimized

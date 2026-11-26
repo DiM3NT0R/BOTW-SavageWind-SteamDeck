@@ -283,8 +283,8 @@ extern "C" bool fsr_api_dispatch(const Fsr3Dispatch *d, int major) {
     dd.motionVectorScale = {d->motion_scale[0], d->motion_scale[1]};
     dd.renderSize = {d->color.width, d->color.height};
     dd.upscaleSize = {d->output.width, d->output.height};
-    dd.enableSharpening = d->sharpness > 0;
-    dd.sharpness = d->sharpness;
+    dd.enableSharpening = (major != 4) && (d->sharpness > 0);
+    dd.sharpness = (major != 4) ? d->sharpness : 0.0f;
     dd.frameTimeDelta = d->dt_ms;
     dd.preExposure = 1.0f;
     dd.reset = d->reset;
